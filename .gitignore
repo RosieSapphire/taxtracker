@@ -1,0 +1,7 @@
+# dirs
+.cache/
+
+# files
+compile_commands.json
+*.o
+taxtrack
