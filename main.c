@@ -1,19 +1,12 @@
 /*
- * TODO: I just finished all the major functionality short of actually
- *       implementing the tax calculating algorythm (whatever the fuck that
- *       will be). All I need to do now is, well, that, but also the writing
- *       and reading to and from a file. DO THAT TOMORROW OR SOMETHING!
- *
  * TODO: Add a "magic number" at the beginning of each file to prevent
  *       accidental reading of improper data. Also just don't accept the file
  *       whatsoever if it doesn't end with ".tax".
  *
- * TODO: Implement flags:
- *  -l FILE       List contents of a ".tax" file.
- *  -a            Set program to add mode.
- *  -r            Set program to remove mode.
- *  -o FILE       Specify output file.
- *  -h            Show this help message.
+ * TODO: I'm honestly fucking tempted to make `const char *const prog` a
+ *       global string, and I don't say that lightly because it's so fucking
+ *       annoying to have to keep passing it into functions and bloating all
+ *       the motherfucking callsites! Jesus, dude!
  */
 
 /* Verify precompiler flag sanity. */
@@ -41,6 +34,10 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-macros"
 
+#define TAX_FILE_MAGIC (0xB1F0D0E5)
+
+#define EXT_LEN 4ul
+
 #define MONTH_ISNT    (-2)
 #define MONTH_INVALID (-1)
 #define MONTH_JAN     (0)
@@ -60,7 +57,7 @@
 #define XACTION_IN  (0u)
 #define XACTION_OUT (1u)
 
-#define ARG_LEN_MAX (4096u)
+#define ARG_LEN_MAX (4096ul)
 #define ARGS_MAX    (64u)
 
 #define FLAGS_MAX (64u)
@@ -84,6 +81,16 @@
         #define debugf(...) ((void)0)
 #endif /* #ifdef DEBUG #else */
 
+#define ALIGNED(_b) __attribute__((aligned((_b))))
+
+enum mode {
+        MODE_INVALID = -1,
+        MODE_LIST,
+        MODE_ADD,
+        MODE_REMOVE,
+        MODE_CNT,
+};
+
 enum flag {
         FLAG_INVALID = -1,
         FLAG_HELP,
@@ -105,29 +112,31 @@ struct arg {
                 uint8_t     month;
                 uint8_t     day;
                 bool        in;
-        } v;
+        } ALIGNED(8) v;
 
-        uint32_t _pad0;
-        uint16_t _pad1;
-        uint8_t  _pad2;
-        int8_t   t;
-};
+        int8_t  t;
+        uint8_t _pad[7];
+} ALIGNED(16);
 
 struct date {
-        uint16_t year;
-        uint8_t  month;
-        uint8_t  day;
-};
+        uint16_t ALIGNED(2) year;
+        uint8_t  ALIGNED(1) month;
+        uint8_t  ALIGNED(1) day;
+} ALIGNED(4);
+
+#define XACTION_USE_LEN 64ul
 
 struct xaction {
+        char use
+        uint64_t    price;
         struct date date;
         uint8_t     type;
 };
 
 struct taxes {
-        uint64_t        xaction_cnt;
-        struct xaction *xactions;
-};
+        ALIGNED(8) uint64_t xaction_cnt;
+        ALIGNED(8) struct xaction *xactions;
+} ALIGNED(16);
 
 static void __attribute__((noreturn)) errorf(const char *const restrict prog,
                                              const char *const restrict fmt,
@@ -172,54 +181,40 @@ static enum flag flag_parse(const char *const restrict flag)
         switch (fc) {
         default:
                 return FLAG_INVALID;
-
         case 'l':
                 return FLAG_LIST;
-
         case 'a':
                 return FLAG_ADD;
-
         case 'r':
                 return FLAG_REMOVE;
-
         case 'h':
                 return FLAG_HELP;
-
         case 'f':
                 return FLAG_FILE;
         }
 }
 
-static const char *arg_type_str(const int8_t t)
+static inline const char *arg_type_str(const int8_t t)
 {
         switch (t) {
         default:
                 return "<UNKNOWN_INVALID>";
-
         case ARG_INVALID:
                 return "<KNOWN_INVALID>";
-
         case ARG_FLAG:
                 return "flag";
-
         case ARG_PATH:
                 return "path";
-
         case ARG_YEAR:
                 return "year";
-
         case ARG_MONTH:
                 return "month";
-
         case ARG_DAY:
                 return "day";
-
         case ARG_IO:
                 return "io";
-
         case ARG_PRICE:
                 return "price";
-
         case ARG_USE:
                 return "use";
         }
@@ -231,7 +226,8 @@ static size_t arg_str_len(const char *const s)
 
         assert(s);
         l = strnlen(s, ARG_LEN_MAX);
-        assert(l);
+        assert(l > 0ul);
+        assert(l < (ARG_LEN_MAX >> 1ul));
 
         return l;
 }
@@ -334,10 +330,6 @@ static bool arg_is_day(const char *const a)
 
 static bool arg_is_path(const char *const a)
 {
-        enum {
-                EXT_LEN = 4ul
-        };
-
         const char  *e;
         const size_t l = arg_str_len(a);
 
@@ -426,6 +418,8 @@ static int arg_month_get(const char *const s)
 
         if (arg_str_len(s) != MON_LEN)
                 return MONTH_ISNT;
+
+        /* FIXME: This is FUCKING CRINGE! */
 
         /* January, June and July. */
         if (a == 'J') {
@@ -518,12 +512,12 @@ static int arg_month_get(const char *const s)
         return MONTH_INVALID;
 }
 
-static int args_parse(struct arg *const restrict out,
-                      const int ac,
-                      const char *const *const restrict av)
+static size_t args_parse(struct arg *const restrict out,
+                         const int ac,
+                         const char *const *const restrict av)
 {
         const char *prog;
-        int         cnt = 0;
+        size_t      cnt = 0ul;
 
         assert(ac > 0);
         assert((unsigned int)ac < FLAGS_MAX);
@@ -614,17 +608,16 @@ static int args_parse(struct arg *const restrict out,
                         }
 
                         assert(price > 0ul);
-
-                        out[cnt].v.in = (s[0] == 'i');
-                        out[cnt].t    = ARG_PRICE;
+                        out[cnt].v.price = price;
+                        out[cnt].t       = ARG_PRICE;
                 } else {
                         /* Assume it's a use string if all else fails. */
                         out[cnt].v.use = s;
                         out[cnt].t     = ARG_USE;
                 }
 
-                debugf("Argument %d \"%s\" is a %s.\n",
-                       cnt + 1,
+                debugf("Argument %lu \"%s\" is a %s.\n",
+                       cnt + 1ul,
                        s,
                        arg_type_str(out[cnt].t));
 
@@ -634,10 +627,87 @@ static int args_parse(struct arg *const restrict out,
         return cnt;
 }
 
-static inline bool args_has_help_flag(const struct arg *const arr,
-                                      const int               cnt)
+static inline bool path_is_valid(const char *const p)
 {
-        for (int i = 0; i < cnt; ++i) {
+        assert(p);
+        return !strncmp(&p[arg_str_len(p) - EXT_LEN], ".tax", EXT_LEN);
+}
+
+/* TODO: Possibly fill this out better? */
+static void args_assert_valid(const char *const restrict prog,
+                              const size_t c,
+                              const struct arg *const restrict a)
+{
+        assert(prog);
+        assert(c);
+        assert(a);
+
+        for (const struct arg *i = a; (size_t)(i - a) < c; ++i) {
+                size_t l;
+
+                switch (i->t) {
+                default:
+                        errorf(prog,
+                               "parsed argument %lu is of "
+                               "invalid type \"%s\"\n",
+                               c,
+                               arg_type_str(i->t));
+                case ARG_FLAG:
+                        assert(i->v.flag != FLAG_INVALID);
+                        break;
+                case ARG_PATH:
+                        l = arg_str_len(i->v.path);
+                        assert(l >= 5ul);
+                        if (!path_is_valid(i->v.path)) {
+                                errorf(prog,
+                                       "file path \"%s\" is not valid;"
+                                       " must have \".tax\" at end.\n",
+                                       i->v.path);
+                        }
+                        break;
+                case ARG_YEAR:
+                        assert(i->v.year >= 2000);
+                        assert(i->v.year <= 9999);
+                        break;
+                case ARG_MONTH:
+                        assert(i->v.month >= MONTH_JAN);
+                        assert(i->v.month <= MONTH_DEC);
+                        break;
+                case ARG_DAY:
+                        /*
+                         * FIXME: I guess I could verify that it's the correct
+                         * maximum day depending on the month, but I don't
+                         * feel like doing that shit because I gotta count for
+                         * fucken' leap years and all'at shit. Fuck that.
+                         */
+                        assert(i->v.day >= 1);
+                        assert(i->v.day <= 31);
+                        break;
+                case ARG_IO:
+                        /* It's a bool; nothing to assert here, lmao. */
+                        break;
+                case ARG_PRICE:
+                        assert(i->v.price > 0ul);
+                        assert(i->v.price < PRICE_ISNT);
+                        break;
+                case ARG_USE:
+                        /*
+                         * This function already verifies the
+                         * length; no need for redundancy.
+                         */
+                        (void)arg_str_len(i->v.use);
+                        break;
+                }
+        }
+}
+
+static inline bool args_has_help_flag(const char *const restrict prog,
+                                      const size_t cnt,
+                                      const struct arg *const restrict arr)
+{
+        args_assert_valid(prog, cnt, arr);
+
+        for (size_t i = 0; i < cnt; ++i) {
                 if (arr[i].t != ARG_FLAG)
                         continue;
 
@@ -672,12 +742,277 @@ static void print_help(const char *const prog)
         printf("  %s -f out.tax -r 46\n", prog);
 }
 
+static inline const char *flag_str(const enum flag f)
+{
+        switch (f) {
+        default:
+                return "<INVALID>";
+        case FLAG_HELP:
+                return "help";
+        case FLAG_FILE:
+                return "file";
+        case FLAG_LIST:
+                return "list";
+        case FLAG_ADD:
+                return "add";
+        case FLAG_REMOVE:
+                return "remove";
+        }
+}
+
+static inline const char *mode_str(const enum mode m)
+{
+        switch (m) {
+        default:
+                return "<INVALID>";
+        case MODE_LIST:
+                return "list";
+        case MODE_ADD:
+                return "add";
+        case MODE_REMOVE:
+                return "remove";
+        }
+}
+
+static inline bool flag_is_op(const enum flag f)
+{
+        return (f == FLAG_LIST || f == FLAG_ADD || f == FLAG_REMOVE);
+}
+
+static inline enum mode mode_from_opflag(const enum flag f)
+{
+        assert(flag_is_op(f));
+
+        /*
+         * TODO: I could probably be clever and make the mode and flag indices
+         *       line up with each other so I could just directly convert via
+         *       copy/cast, but I dunno, man, this fucken' works fine...
+         */
+        switch (f) {
+        default:
+                return MODE_INVALID;
+        case FLAG_LIST:
+                return MODE_LIST;
+        case FLAG_ADD:
+                return MODE_ADD;
+        case FLAG_REMOVE:
+                return MODE_REMOVE;
+        }
+}
+
+static const char *args_get_path_and_mode(
+        const char *const prog,
+        enum mode *const  mode_o,
+        const size_t      cnt,
+        const struct arg *const restrict arr)
+{
+        const struct arg *fflag = NULL, *fpath = NULL, *opflag = NULL;
+        const char       *path = NULL;
+
+        assert(mode_o);
+        assert(*mode_o == MODE_INVALID);
+        args_assert_valid(prog, cnt, arr);
+
+        for (const struct arg *i = arr; (size_t)(i - arr) < cnt; ++i) {
+                if (i->t == ARG_FLAG && i->v.flag == FLAG_FILE) {
+                        fflag = i;
+                        break;
+                }
+        }
+
+        if (!fflag)
+                errorf(prog, "user argument list contains no -f flag.\n");
+
+        fpath = fflag + 1ul;
+        assert(fpath - arr >= 0l);
+        if ((size_t)(fpath - arr) > cnt)
+                errorf(prog, "no file path passed after -f flag.\n");
+
+        if (fpath->t != ARG_PATH) {
+                errorf(prog,
+                       "argument following -f is not "
+                       "a valid path; it's \"%s\".\n",
+                       arg_type_str(fpath->t));
+        }
+
+        path = fpath->v.path;
+
+        opflag = fflag + 2ul;
+        assert(opflag - arr > 0l);
+        if ((size_t)(opflag - arr) > cnt)
+                errorf(prog,
+                       "no operational flag specified after tax file.\n");
+
+        if (opflag->t != ARG_FLAG) {
+                errorf(prog,
+                       "argument following file path \"%s\" "
+                       "is not a flag; it's \"%s\".\n",
+                       fpath->v.path,
+                       arg_type_str(opflag->t));
+        }
+
+        if (!flag_is_op(opflag->v.flag)) {
+                errorf(prog,
+                       "flag after specified file path arguments is "
+                       "not an operation flag (-l, -a or -r); it's %s\n",
+                       flag_str(opflag->v.flag));
+        }
+
+        *mode_o = mode_from_opflag(opflag->v.flag);
+        return path;
+}
+
+static FILE *tax_file_open(const char *const prog,
+                           const char *const path,
+                           const char *const restrict param)
+{
+        FILE *fp;
+        char  fm;
+
+        assert(path_is_valid(path));
+        assert(param);
+        assert(param[1] == 'b' || param[2] == '\0');
+
+        fm = param[0];
+        assert(fm == 'r' || fm == 'w' || fm == 'a');
+
+        /*
+         * FIXME: Append mode not currently supported. I might not at all,
+         *        tbh, I'll just read the struct, modify it, and write the new
+         *        data to the file wholesale; I don't really care.
+         */
+        assert(fm != 'a');
+
+        fp = fopen(path, param);
+        if (fp)
+                return fp;
+
+        errorf(prog,
+               "failed to open tax file from "
+               "\"%s\" for %s; %s.\n",
+               path,
+               /* FIXME: fugly. */
+               (fm == 'r')
+                       ? "reading"
+                       : ((fm == 'w')
+                                  ? "writing"
+                                  : ((fm == 'a') ? "appending"
+                                                 : "<INVALID_FILE_MODE>")),
+               (fm == 'r' || fm == 'a') ? "doesn't exist" : "unknown error");
+
+        return NULL;
+}
+
+static void mode_proc_list(const char *const restrict prog,
+                           const char *const restrict path,
+                           const struct taxes *const restrict t)
+{
+        FILE *f = tax_file_open(prog, path, "rb");
+
+        (void)t;
+
+        fclose(f);
+}
+
+static void mode_proc_add(const char *const restrict prog,
+                          const char *const restrict path,
+                          const struct taxes *const restrict t)
+{
+        /* TODO: */
+        (void)t;
+        debugf("%s: mode_proc_add(\"%s\")\n", prog, path);
+}
+
+static void mode_proc_remove(const char *const restrict prog,
+                             const char *const restrict path,
+                             const struct taxes *const restrict t)
+{
+        /* TODO: */
+        (void)t;
+        debugf("%s: mode_proc_remove(\"%s\")\n", prog, path);
+}
+
+static inline void mode_proc(const char *const restrict prog,
+                             struct taxes *const restrict t,
+                             const enum mode m,
+                             const char *const restrict path,
+                             const size_t ac,
+                             const struct arg *const restrict al)
+{
+        assert(path);
+        assert(m != MODE_INVALID);
+        args_assert_valid(prog, ac, al);
+
+        {
+                /* -a 2026 May 23 in 8496.24 "Agronaut Software, LLC." */
+                const struct arg fa[7u] = {
+                        {              .v.year = 2026u,  .t = ARG_YEAR },
+                        {         .v.month = MONTH_MAY, .t = ARG_MONTH },
+                        {                 .v.day = 23u,   .t = ARG_DAY },
+                        {                 .v.in = true,    .t = ARG_IO },
+                        {            .v.price = 849624, .t = ARG_PRICE },
+                        { .v.use = "Argonaut Software",   .t = ARG_USE },
+                };
+                const uint64_t xcnt  = 1ul;
+                const uint32_t magic = TAX_FILE_MAGIC;
+
+                /* FIXME TODO REMOVEME TMP: TEMP FILE FOR TESTING! */
+                FILE *ff = tax_file_open(prog, path, "wb");
+
+                fwrite(&magic, sizeof(magic), 1ul, ff);
+                fwrite(&xcnt, sizeof(xcnt), 1ul, ff);
+
+                /* for () */
+                {
+                        assert(fa[0].t == ARG_YEAR);
+                        assert(fa[1].t == ARG_MONTH);
+                        assert(fa[2].t == ARG_DAY);
+                        assert(fa[3].t == ARG_IO);
+                        assert(fa[4].t == ARG_PRICE);
+                        assert(fa[5].t == ARG_USE);
+
+                        const struct xaction xa = {
+                                .date = {
+                                        .year = fa[0].v.year,
+                                        .month = fa[1].v.month,
+                                        .day = fa[2].v.day,
+                                },
+                                .type = fa[3].v.in,
+                        };
+
+                        fwrite(ff);
+
+                        struct xaction {
+                                ALIGNED(4) struct date date;
+                                uint8_t type;
+                                uint8_t _pad[3];
+                        } ALIGNED(8);
+                }
+
+                fclose(ff);
+        }
+
+        (void (*[MODE_CNT])(const char *const restrict,
+                            const char *const restrict,
+                            const struct taxes *const restrict)) {
+                &mode_proc_list,
+                &mode_proc_add,
+                &mode_proc_remove,
+        }[m](prog, path, t);
+}
+
 int main(const int argc, const char **argv)
 {
-        const char *const prog = argv[0];
+        const char       *path = NULL;
+        enum mode         mode = MODE_INVALID;
+        struct arg        args[ARGS_MAX];
+        size_t            arg_cnt = 0ul;
+        const char *const prog    = argv[0];
 
-        struct arg args[ARGS_MAX];
-        int        arg_cnt = 0;
+        struct taxes taxes = {
+                .xaction_cnt = 0ul,
+                .xactions    = NULL,
+        };
 
         assert(prog);
         debugf("Rosie's Tax Tracker CLI [DEBUG]\n");
@@ -689,12 +1024,25 @@ int main(const int argc, const char **argv)
         assert(arg_cnt);
 
         /* Prioritize help flag above all else. */
-        if (args_has_help_flag(args, arg_cnt)) {
+        if (args_has_help_flag(prog, arg_cnt, args)) {
                 print_help(prog);
                 exit(EXIT_SUCCESS);
         }
 
-        debugf("NO PROBLEMS!\n");
+        path = args_get_path_and_mode(prog, &mode, arg_cnt, args);
+        assert(path);
+        assert(strnlen(path, ARG_LEN_MAX) > 0ul);
+        assert(mode != MODE_INVALID);
+
+        debugf("args_get_path_and_mode() returns:\n"
+               "\t.path = \"%s\",\n"
+               "\t.mode = %s\n",
+               path,
+               mode_str(mode));
+
+        mode_proc(prog, &taxes, mode, path, arg_cnt, args);
+
+        debugf("SUCCESS!\n");
 
         exit(EXIT_SUCCESS);
 }
