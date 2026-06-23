@@ -1,2 +1,2 @@
 # Tax Tracker
-Just a shitty program I wrote for doing my fucken' taxes, lmfao.
+A program a wrote for tracking all my taxable income and write-off-able payments.
